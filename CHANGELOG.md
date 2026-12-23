@@ -1,10 +1,15 @@
 # Changelog
 
-## [v0.0.3]
+## [v1.0.0]
+Stable version release
+
+### Added
+
+- Nothing.
 
 ### Fixed
 
-- Video sync issue causing some unneeded frame skip.
+- Nothing.
 
 ### Changed
 

@@ -91,7 +91,7 @@ load_rom_from_flash(uint8_t emu_engine)
 #error "Roms compression is not supported on SD Card"
 #else
     uint32_t src_size = 0;
-    const uint8_t *src = odroid_overlay_cache_file_in_flash(ACTIVE_FILE->path, &src_size, false);
+    const uint8_t *src = odroid_overlay_cache_file_in_flash_cancellable(ACTIVE_FILE->path, &src_size, false);
     if (src == NULL || src_size == 0) {
         return 0;
     }
@@ -134,7 +134,9 @@ load_rom_from_flash(uint8_t emu_engine)
 
     if (size > free_ram) {
         uint32_t cached = 0;
-        cart.rom = odroid_overlay_cache_file_in_flash(ACTIVE_FILE->path, &cached, false);
+        /* B cancels the "Caching game…" pass and hot-boots the launcher.
+         * Bridge falls back to the non-cancellable slot on old firmware. */
+        cart.rom = odroid_overlay_cache_file_in_flash_cancellable(ACTIVE_FILE->path, &cached, false);
         if (cart.rom != NULL && cached != 0)
             size = cached;
     } else {

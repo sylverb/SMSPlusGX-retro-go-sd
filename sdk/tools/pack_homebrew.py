@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Retro-Go SD core SDK contributors
 """
 Package a standalone homebrew build into the GWHB-header .bin format
 loaded from /homebrews/ (see Core/Inc/retro-go/gwhb.h and
 run_gwhb_homebrew() in Core/Src/retro-go/rg_emulators.c).
+
+Same multi-segment payload model as pack_core.py: segment 0 is always
+RAM_EMU (entry trampoline at offset 0); optional ITCM / RAM_UC segments
+are auto-detected from ELF symbols (or passed via --segment).
 
 File layout (little-endian):
 
     offset 0   "GWHB" magic
     offset 4   header_version  u16  == GWHB_META_VERSION
     offset 6   header_length   u16  == sizeof(gwhb_meta_t) + cover_size
-    offset 8   gwhb_meta_t
+    offset 8   gwhb_meta_t     (segments[] like gnw_core_meta_t)
     ...        optional cover JPEG
-    8+header_length  code payload (RAM_EMU, entry at offset 0)
+    8+header_length  payload: segments[0].code_size, then [1], ...
 
 Usage:
 
@@ -28,28 +34,129 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 GWHB_MAGIC = b"GWHB"
 GWHB_HEADER_MIN_SIZE = 8
 GWHB_META_VERSION = 1
 COVER_SIZE_MAX = 10 * 1024  # must match COVER_SIZE in gui.c
-# Must match COVER_MAX_WIDTH/HEIGHT in Core/Src/retro-go/gui.c (HW JPEG scratch).
 COVER_MAX_WIDTH = 186
 COVER_MAX_HEIGHT = 100
 
-# Mirror gwhb_meta_t exactly (Core/Inc/retro-go/gwhb.h).
-META_STRUCT_FORMAT = "<IIIIIII32sBBBB32s"
+GNW_CORE_MAX_SEGMENTS = 4
+REGION_NAME_TO_ID = {"ram_emu": 0, "itcm": 1, "ram_uc": 2}
+REGION_ID_TO_NAME = {v: k for k, v in REGION_NAME_TO_ID.items()}
+
+SEGMENT_STRUCT_FORMAT = "<III"
+SEGMENT_STRUCT_SIZE = struct.calcsize(SEGMENT_STRUCT_FORMAT)
+assert SEGMENT_STRUCT_SIZE == 12, SEGMENT_STRUCT_SIZE
+
+# Mirror gwhb_meta_t (Core/Inc/retro-go/gwhb.h):
+# 4x u32 + segments[4] + cover_offset/size + name[32] + version(4) + reserved[16]
+META_STRUCT_FORMAT = (
+    "<IIII"
+    + (SEGMENT_STRUCT_FORMAT[1:] * GNW_CORE_MAX_SEGMENTS)
+    + "II32sBBBB16s"
+)
 META_STRUCT_SIZE = struct.calcsize(META_STRUCT_FORMAT)
-assert META_STRUCT_SIZE == 96, META_STRUCT_SIZE
+assert META_STRUCT_SIZE == 124, META_STRUCT_SIZE
+
+AUTO_EXTRA_SEGMENTS = (
+    {
+        "region": "itcm",
+        "start": "__ITCM_CORE_START__",
+        "code_end": "__CORE_ITCM_CODE_END__",
+        "bss_end": "__CORE_ITCM_BSS_END__",
+        "section": ".core_itcm",
+    },
+    {
+        "region": "ram_uc",
+        "start": "__RAM_UC_CORE_START__",
+        "code_end": "__CORE_RAM_UC_CODE_END__",
+        "bss_end": "__CORE_RAM_UC_BSS_END__",
+        "section": ".core_ram_uc",
+    },
+)
+
+
+def objcopy_tool_from_nm(nm_tool: str) -> str:
+    nm_tool = str(nm_tool)
+    if nm_tool.endswith("nm"):
+        return nm_tool[:-2] + "objcopy"
+    return "arm-none-eabi-objcopy"
+
+
+def extract_section_bytes(objcopy: str, elf_path: Path, section: str, expected_size: int) -> bytes:
+    if expected_size == 0:
+        return b""
+    with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+    try:
+        subprocess.run(
+            [objcopy, "-O", "binary", f"--only-section={section}", str(elf_path), str(tmp_path)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        data = tmp_path.read_bytes()
+    except subprocess.CalledProcessError as e:
+        sys.exit(
+            f"error: objcopy failed extracting {section} from {elf_path}: "
+            f"{e.stderr or e.stdout or e}"
+        )
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    if len(data) != expected_size:
+        sys.exit(
+            f"error: section {section} extracted as {len(data)} bytes, "
+            f"expected code_size={expected_size}"
+        )
+    return data
+
+
+def discover_auto_segments(symbols: dict[str, int], elf_path: Path, objcopy: str):
+    found = []
+    for spec in AUTO_EXTRA_SEGMENTS:
+        needed = (spec["start"], spec["code_end"], spec["bss_end"])
+        if not all(name in symbols for name in needed):
+            continue
+        region = REGION_NAME_TO_ID[spec["region"]]
+        seg_start = symbols[spec["start"]]
+        seg_code_end = symbols[spec["code_end"]]
+        seg_bss_end = symbols[spec["bss_end"]]
+        code_size = seg_code_end - seg_start
+        bss_size = seg_bss_end - seg_code_end
+        if code_size < 0 or bss_size < 0:
+            sys.exit(
+                f"error: auto segment {spec['region']}: negative size "
+                f"(code={code_size}, bss={bss_size})"
+            )
+        if code_size == 0 and bss_size == 0:
+            continue
+        payload = extract_section_bytes(objcopy, elf_path, spec["section"], code_size)
+        found.append((region, code_size, bss_size, payload, spec["region"]))
+    return found
+
+
+def parse_segment_arg(spec: str):
+    parts = spec.split(":", 4)
+    if len(parts) != 5:
+        sys.exit(
+            f"error: --segment must be "
+            f"region:start_symbol:code_end_symbol:bss_end_symbol:bin_file, got {spec!r}"
+        )
+    region_name, start_symbol, code_end_symbol, bss_end_symbol, bin_file = parts
+    region = REGION_NAME_TO_ID.get(region_name)
+    if region is None:
+        sys.exit(
+            f"error: --segment region {region_name!r} must be one of "
+            f"{sorted(REGION_NAME_TO_ID)}"
+        )
+    return region, start_symbol, code_end_symbol, bss_end_symbol, Path(bin_file)
 
 
 def parse_version(spec: str) -> tuple[int, int, int]:
-    """Parse X.Y.Z / git describe / NOTAG into (major, minor, patch).
-
-    Only the leading X.Y.Z is stored in the header (3 bytes); the full
-    describe string is for build logs / Makefile only. NOTAG / empty → 0.0.0.
-    """
     s = spec.strip()
     if not s or s.upper() == "NOTAG":
         return 0, 0, 0
@@ -132,7 +239,6 @@ def prepare_cover(path: Path | None) -> bytes:
         sys.exit(f"error: cover not found: {path}")
     data = path.read_bytes()
 
-    # Resize when needed so the firmware HW-JPEG scratch cannot overflow.
     dims = jpeg_sof_dimensions(data)
     need_resize = dims is None or dims[0] > COVER_MAX_WIDTH or dims[1] > COVER_MAX_HEIGHT
     if need_resize or path.suffix.lower() in {".png", ".bmp", ".gif", ".webp"}:
@@ -177,8 +283,47 @@ def prepare_cover(path: Path | None) -> bytes:
     return data
 
 
+def pack_meta(
+    required_abi_version: int,
+    required_abi_min_size: int,
+    flags: int,
+    segments: list[tuple[int, int, int]],
+    cover_offset: int,
+    cover_size: int,
+    name_bytes: bytes,
+    ver_maj: int,
+    ver_min: int,
+    ver_pat: int,
+) -> bytes:
+    fields: list = [
+        required_abi_version,
+        required_abi_min_size,
+        flags,
+        len(segments),
+    ]
+    padded = list(segments) + [(0, 0, 0)] * (GNW_CORE_MAX_SEGMENTS - len(segments))
+    for region, code_size, bss_size in padded:
+        fields.extend([region, code_size, bss_size])
+    fields.extend(
+        [
+            cover_offset,
+            cover_size,
+            name_bytes.ljust(32, b"\0"),
+            ver_maj,
+            ver_min,
+            ver_pat,
+            0,
+            b"\x00" * 16,
+        ]
+    )
+    meta = struct.pack(META_STRUCT_FORMAT, *fields)
+    assert len(meta) == META_STRUCT_SIZE
+    return meta
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--elf", type=Path, required=True, help="linked homebrew ELF")
     ap.add_argument("--bin", type=Path, required=True,
                     help="flat RAM_EMU payload (objcopy -O binary)")
@@ -187,8 +332,16 @@ def main() -> None:
                     help="X.Y.Z, git describe (vX.Y.Z…), or NOTAG → 0.0.0 (default: %(default)s)")
     ap.add_argument("--cover", type=Path, default=None,
                     help="optional JPEG cover (<= 10 KiB)")
-    ap.add_argument("--flags", type=lambda s: int(s, 0), default=0)
+    ap.add_argument("--flags", type=lambda s: int(s, 0), default=0,
+                    help="raw gwhb_meta_t.flags (ORed with --no-savestates)")
+    ap.add_argument("--no-savestates", action="store_true",
+                    help="set GWHB_FLAG_NO_SAVESTATES (hide Resume/Save/Reload UI)")
+    ap.add_argument("--segment", action="append", default=[],
+                    help="repeatable: region:start:code_end:bss_end:bin (segments 1..3)")
+    ap.add_argument("--no-auto-segments", action="store_true",
+                    help="do not auto-detect ITCM/RAM_UC from ELF symbols")
     ap.add_argument("--nm", default="arm-none-eabi-nm")
+    ap.add_argument("--objcopy", default=None)
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
 
@@ -202,6 +355,7 @@ def main() -> None:
         sys.exit(f"error: bin not found: {args.bin}")
 
     symbols = run_nm(args.nm, args.elf)
+    objcopy = args.objcopy or objcopy_tool_from_nm(args.nm)
 
     def sym(name: str) -> int:
         if name not in symbols:
@@ -211,52 +365,94 @@ def main() -> None:
     ram_emu_start = sym("__RAM_EMU_START__")
     code_end = sym("__CORE_CODE_END__")
     bss_end = sym("__CORE_BSS_END__")
-    code_size = code_end - ram_emu_start
-    bss_size = bss_end - code_end
+    seg0_code_size = code_end - ram_emu_start
+    seg0_bss_size = bss_end - code_end
 
-    payload = args.bin.read_bytes()
-    if len(payload) != code_size:
+    seg0_payload = args.bin.read_bytes()
+    if len(seg0_payload) != seg0_code_size:
         sys.exit(
-            f"error: {args.bin} is {len(payload)} bytes, expected code_size={code_size} "
+            f"error: {args.bin} is {len(seg0_payload)} bytes, expected code_size={seg0_code_size} "
             f"(from __CORE_CODE_END__ - __RAM_EMU_START__)"
         )
 
     abi_version_off = sym("GW_CORE_BUILT_ABI_VERSION") - ram_emu_start
     abi_size_off = sym("GW_CORE_BUILT_ABI_SIZE") - ram_emu_start
-    required_abi_version = read_u32_at(payload, abi_version_off)
-    required_abi_min_size = read_u32_at(payload, abi_size_off)
+    required_abi_version = read_u32_at(seg0_payload, abi_version_off)
+    required_abi_min_size = read_u32_at(seg0_payload, abi_size_off)
+
+    segments: list[tuple[int, int, int]] = [
+        (REGION_NAME_TO_ID["ram_emu"], seg0_code_size, seg0_bss_size)
+    ]
+    payloads: list[bytes] = [seg0_payload]
+    used_regions = {REGION_NAME_TO_ID["ram_emu"]}
+
+    for region, start_symbol, code_end_symbol, bss_end_symbol, bin_file in (
+        parse_segment_arg(s) for s in args.segment
+    ):
+        seg_start = sym(start_symbol)
+        seg_code_end = sym(code_end_symbol)
+        seg_bss_end = sym(bss_end_symbol)
+        seg_code_size = seg_code_end - seg_start
+        seg_bss_size = seg_bss_end - seg_code_end
+        seg_payload = bin_file.read_bytes()
+        if len(seg_payload) != seg_code_size:
+            sys.exit(
+                f"error: {bin_file} is {len(seg_payload)} bytes, expected "
+                f"code_size={seg_code_size}"
+            )
+        segments.append((region, seg_code_size, seg_bss_size))
+        payloads.append(seg_payload)
+        used_regions.add(region)
+
+    if not args.no_auto_segments:
+        for region, code_size, bss_size, payload, region_name in discover_auto_segments(
+            symbols, args.elf, objcopy
+        ):
+            if region in used_regions:
+                continue
+            print(
+                f"pack_homebrew: auto segment {region_name} "
+                f"(code={code_size}B bss={bss_size}B)"
+            )
+            segments.append((region, code_size, bss_size))
+            payloads.append(payload)
+            used_regions.add(region)
+
+    if len(segments) > GNW_CORE_MAX_SEGMENTS:
+        sys.exit(f"error: {len(segments)} segments total, max is {GNW_CORE_MAX_SEGMENTS}")
+    if segments[0][0] != REGION_NAME_TO_ID["ram_emu"]:
+        sys.exit("error: segment[0] must be ram_emu")
 
     cover = prepare_cover(args.cover)
     cover_offset = (GWHB_HEADER_MIN_SIZE + META_STRUCT_SIZE) if cover else 0
     cover_size = len(cover)
     header_length = META_STRUCT_SIZE + cover_size
 
-    ver_maj, ver_min, ver_pat = parse_version(args.version)
+    # GWHB_FLAG_NO_SAVESTATES = 1 << 0 (Core/Inc/retro-go/gwhb.h)
+    flags = args.flags
+    if args.no_savestates:
+        flags |= 1 << 0
 
-    meta = struct.pack(
-        META_STRUCT_FORMAT,
+    ver_maj, ver_min, ver_pat = parse_version(args.version)
+    meta = pack_meta(
         required_abi_version,
         required_abi_min_size,
-        args.flags,
-        code_size,
-        bss_size,
+        flags,
+        segments,
         cover_offset,
         cover_size,
-        name_bytes.ljust(32, b"\0"),
+        name_bytes,
         ver_maj,
         ver_min,
         ver_pat,
-        0,
-        b"\0" * 32,
     )
-    assert len(meta) == META_STRUCT_SIZE
 
     envelope = (
         GWHB_MAGIC
         + struct.pack("<HH", GWHB_META_VERSION, header_length)
         + meta
         + cover
-        + payload
+        + b"".join(payloads)
     )
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -264,7 +460,13 @@ def main() -> None:
 
     print(f"pack_homebrew: wrote {args.out} ({len(envelope)} bytes)")
     print(f"  name={args.name!r} version={ver_maj}.{ver_min}.{ver_pat}")
-    print(f"  code={code_size}B bss={bss_size}B cover={cover_size}B")
+    print(f"  flags=0x{flags:x}" + (" (NO_SAVESTATES)" if flags & 1 else ""))
+    print(f"  cover={cover_size}B")
+    for i, (region, code_size, bss_size) in enumerate(segments):
+        print(
+            f"  segment[{i}]: region={REGION_ID_TO_NAME.get(region, region)} "
+            f"code={code_size}B bss={bss_size}B"
+        )
     print(
         f"  required_abi_version={required_abi_version} "
         f"required_abi_min_size={required_abi_min_size}"

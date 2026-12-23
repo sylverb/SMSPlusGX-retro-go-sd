@@ -1,4 +1,7 @@
 /*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Retro-Go SD core SDK contributors
+ *
  * Game & Watch Retro-Go firmware ABI
  *
  * Stable, versioned contract between this firmware and runtime-loaded
@@ -405,8 +408,7 @@ typedef struct {
 
     /* ================================================================
      * v1 append: surface required to port a "classic" emulator core
-     * (e.g. Watara Supervision) to the external-core model. Identified
-     * by porting Core/Src/porting/wsv/main_wsv.c against this ABI.
+     * to the external-core model.
      * ================================================================ */
     char    *(*strcpy)(char *, const char *);
     void    *(*malloc)(size_t size);
@@ -516,9 +518,9 @@ typedef struct {
     unsigned int (*lz4_get_file_size)(const void *src);
 
     /* ================================================================
-     * v2 append: Tamagotchi P1 (tamalib) — frame-pacing reset after
-     * save-state catch-up fast-forward (static frame_integrator lives
-     * in firmware common.c).
+     * v2 append: reset frame-pacing after save-state catch-up
+     * fast-forward (static frame_integrator lives in firmware
+     * common.c). Kept for ABI compatibility with packed cores.
      * ================================================================ */
     void     (*common_emu_frame_loop_reset)(void);
 
@@ -619,6 +621,78 @@ typedef struct {
                              const uint8_t *alpha_palette, image_hint_t hint,
                              imlib_draw_row_callback_t callback,
                              void *dst_row_override);
+
+    /* ================================================================
+     * v2 append (ours): derived-blob flash cache. A core that decodes or
+     * weaves an asset once (the arcade master's woven 68000 program, its
+     * Z80 flag tables, a tile-plane LUT) stores it in external flash
+     * under a key and gets a memory-mapped pointer back on every later
+     * launch, instead of paying the RAM and the rebuild each time.
+     *
+     * The streaming form exists because the one-shot form needs a RAM
+     * buffer the size of the blob: a 512KB ROM entry did not fit in the
+     * machine pool and the failure looked like a missing ROM.
+     *
+     * NOTE FOR UPSTREAM: nothing here is arcade-specific -- any core that
+     * caches decoded assets wants it. Until it is upstream, a core built
+     * against these slots cannot run on stock firmware, because
+     * gnw_core_probe() gates on required_abi_min_size <= sizeof(abi).
+     * ================================================================ */
+    /* Both builds provide lookup: SD probes the writable NOR cache, while
+     * SD_CARD=0 resolves a preplaced FrogFS sidecar through its LittleFS
+     * index. Store slots below remain NULL on SD_CARD=0. Keep the slots in
+     * both variants so the ABI table layout never differs. */
+    const uint8_t *(*lookup_data_in_flash)(const char *key, uint32_t *size_out);
+    const uint8_t *(*store_data_in_flash)(const char *key, const uint8_t *data,
+                                          uint32_t data_size);
+    void           (*store_data_set_progress_cb)(void (*cb)(uint32_t done, uint32_t total));
+    /* Streaming form; flash_stream_t is owned by the CALLER (gw_flash_alloc.h).
+     * The trampolines must stay RESIDENT in a core: they run while OSPI is
+     * unmapped, so a callback in flash faults. */
+    bool           (*store_data_begin)(void *st, const char *key, uint32_t total_size);
+    bool           (*store_data_append)(void *st, const uint8_t *buf, uint32_t len);
+    const uint8_t *(*store_data_finish)(void *st);
+    void           (*store_data_abort)(void *st);
+
+    /* ================================================================
+     * v2 append (ours): four small slots the arcade core needs and the
+     * bridge did not carry. lcd_pen() is static inline over lcd_get_mode()
+     * and needs no slot of its own.
+     * ================================================================ */
+    int  (*lcd_get_mode)(void);
+    void (*odroid_overlay_draw_progress_bar)(const char *header, uint8_t progress);
+    bool (*rg_storage_mkdir)(const char *dir);
+    const char *(*rg_dirname)(const char *path);
+
+    /* ================================================================
+     * v2 append: flash cache capacity (extflash − reserved OFW / layout).
+     * NULL on SD_CARD=0 builds (same as the other flash_alloc slots).
+     * ================================================================ */
+    uint32_t (*flash_cache_usable_size)(void);
+
+    /* ================================================================
+     * v2 append: cancellable progress / flash-cache helpers.
+     * Original draw_progress_bar + cache_file_in_flash stay non-cancellable.
+     * NULL on older firmware — cores must NULL-check.
+     * ================================================================ */
+    bool     (*odroid_overlay_progress_poll_cancel)(void);
+    bool     (*odroid_overlay_draw_progress_bar_cancellable)(const char *header, uint8_t progress);
+    uint8_t *(*odroid_overlay_cache_file_in_flash_cancellable)(const char *file_path,
+                                                               uint32_t *file_size_p,
+                                                               bool byte_swap);
+    uint8_t *(*odroid_overlay_cache_file_in_flash_relocate_cancellable)(
+        const char *file_path, uint32_t *file_size_p, bool byte_swap,
+        gw_flash_relocate_cb_t relocate_cb);
+
+    /* ================================================================
+     * v2 append: file-manager helpers (rename/move without copying, free
+     * space). NULL / absent on older firmware — check `size` before use.
+     * rg_storage_rename() REPLACES an existing destination: callers that
+     * must not overwrite have to check with rg_storage_exists() first.
+     * ================================================================ */
+    bool     (*rg_storage_rename)(const char *old_path, const char *new_path);
+    bool     (*rg_storage_free_space)(const char *path, uint64_t *free_bytes,
+                                      uint64_t *total_bytes);
 
 } gw_firmware_abi_t;
 

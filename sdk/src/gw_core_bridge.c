@@ -1,4 +1,7 @@
 /*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Retro-Go SD core SDK contributors
+ *
  * core_common bridge trampolines.
  *
  * One `core_<name>` function per entry of gw_firmware_abi_t that a classic
@@ -15,7 +18,7 @@
  *   - __aeabi_ldivmod / __aeabi_uldivmod: return a {quot,rem} pair in
  *     r0-r3 per AAPCS, which a plain C function pointer can't express.
  *     ldivmod_quot/ldivmod_rem (and the u* variants) ARE in the ABI for
- *     when this is needed — see docs/PICO8_EXTERNAL_MODULE.md.
+ *     when this is needed.
  * If a core's link fails with "undefined reference to __aeabi_*", that
  * core is the first to need the above.
  *
@@ -384,12 +387,14 @@ int core_vsnprintf(char *s, size_t n, const char *fmt, va_list ap)
     return gw_firmware_abi()->vsnprintf(s, n, fmt, ap);
 }
 
-/* Minimal LCG — FCEU_MemoryRand / NSF visuals only need non-crypto entropy. */
+/* Minimal LCG. Must span 0..RAND_MAX (newlib: 0x7fffffff). Returning only
+ * 15 bits silently kills callers that do rand()/RAND_MAX (Celeste INST_NOISE
+ * dash whoosh, etc.). */
 static unsigned long core_rand_state = 1;
 int core_rand(void)
 {
     core_rand_state = core_rand_state * 1103515245UL + 12345UL;
-    return (int)((core_rand_state >> 16) & 0x7fff);
+    return (int)((core_rand_state >> 1) & 0x7fffffffUL);
 }
 
 /*
@@ -1081,8 +1086,8 @@ rg_stat_t core_rg_storage_stat(const char *path)
 {
     return gw_firmware_abi()->rg_storage_stat(path);
 }
-/* PokeMini (TARGET_GNW) calls rg_storage_exists for optional BIOS load.
- * Compose from rg_storage_stat — no ABI append. */
+/* External cores (e.g. PokeMini) call rg_storage_exists for optional BIOS
+ * load. Compose from rg_storage_stat — no ABI append. */
 bool core_rg_storage_exists(const char *path)
 {
     return gw_firmware_abi()->rg_storage_stat(path).exists;
@@ -1333,4 +1338,118 @@ char  *getenv(const char *name) { return core_getenv(name); }
 unsigned long strtoul(const char *nptr, char **endptr, int base)
 {
     return core_strtoul(nptr, endptr, base);
+}
+
+/* ---- ours: derived-blob flash cache + four small slots ---------------
+ * A core that decodes or weaves an asset once caches it in external flash
+ * under a key and gets a memory-mapped pointer back on every later launch
+ * (the arcade master's woven 68000 program, its Z80 flag tables, the
+ * YM2610 LFO table). See gw_firmware_abi.h.
+ *
+ * KEEP THESE RESIDENT. The streaming trampolines run while OSPI is
+ * unmapped, so a core that sweeps them into a flash-resident cold section
+ * faults on the first blob. They are ~230 bytes in total. */
+const uint8_t *core_lookup_data_in_flash(const char *key, uint32_t *size_out)
+{
+    return gw_firmware_abi()->lookup_data_in_flash(key, size_out);
+}
+const uint8_t *core_store_data_in_flash(const char *key, const uint8_t *data, uint32_t data_size)
+{
+    return gw_firmware_abi()->store_data_in_flash(key, data, data_size);
+}
+void core_store_data_set_progress_cb(void (*cb)(uint32_t done, uint32_t total))
+{
+    gw_firmware_abi()->store_data_set_progress_cb(cb);
+}
+bool core_store_data_begin(void *st, const char *key, uint32_t total_size)
+{
+    return gw_firmware_abi()->store_data_begin(st, key, total_size);
+}
+bool core_store_data_append(void *st, const uint8_t *buf, uint32_t len)
+{
+    return gw_firmware_abi()->store_data_append(st, buf, len);
+}
+const uint8_t *core_store_data_finish(void *st)
+{
+    return gw_firmware_abi()->store_data_finish(st);
+}
+void core_store_data_abort(void *st)
+{
+    gw_firmware_abi()->store_data_abort(st);
+}
+uint32_t core_flash_cache_usable_size(void)
+{
+    const gw_firmware_abi_t *abi = gw_firmware_abi();
+    if (!abi->flash_cache_usable_size)
+        return 0;
+    return abi->flash_cache_usable_size();
+}
+int core_lcd_get_mode(void)
+{
+    return gw_firmware_abi()->lcd_get_mode();
+}
+void core_odroid_overlay_draw_progress_bar(const char *header, uint8_t progress)
+{
+    gw_firmware_abi()->odroid_overlay_draw_progress_bar(header, progress);
+}
+bool core_odroid_overlay_progress_poll_cancel(void)
+{
+    const gw_firmware_abi_t *abi = gw_firmware_abi();
+    if (!abi->odroid_overlay_progress_poll_cancel)
+        return false;
+    return abi->odroid_overlay_progress_poll_cancel();
+}
+bool core_odroid_overlay_draw_progress_bar_cancellable(const char *header, uint8_t progress)
+{
+    const gw_firmware_abi_t *abi = gw_firmware_abi();
+    if (!abi->odroid_overlay_draw_progress_bar_cancellable)
+        return true; /* old firmware: keep going */
+    return abi->odroid_overlay_draw_progress_bar_cancellable(header, progress);
+}
+uint8_t *core_odroid_overlay_cache_file_in_flash_cancellable(const char *file_path,
+                                                             uint32_t *file_size_p,
+                                                             bool byte_swap)
+{
+    const gw_firmware_abi_t *abi = gw_firmware_abi();
+    if (!abi->odroid_overlay_cache_file_in_flash_cancellable)
+        return abi->odroid_overlay_cache_file_in_flash(file_path, file_size_p, byte_swap);
+    return abi->odroid_overlay_cache_file_in_flash_cancellable(file_path, file_size_p, byte_swap);
+}
+uint8_t *core_odroid_overlay_cache_file_in_flash_relocate_cancellable(
+    const char *file_path, uint32_t *file_size_p, bool byte_swap,
+    gw_flash_relocate_cb_t relocate_cb)
+{
+    const gw_firmware_abi_t *abi = gw_firmware_abi();
+    if (!abi->odroid_overlay_cache_file_in_flash_relocate_cancellable)
+        return abi->odroid_overlay_cache_file_in_flash_relocate(
+            file_path, file_size_p, byte_swap, relocate_cb);
+    return abi->odroid_overlay_cache_file_in_flash_relocate_cancellable(
+        file_path, file_size_p, byte_swap, relocate_cb);
+}
+bool core_rg_storage_mkdir(const char *dir)
+{
+    return gw_firmware_abi()->rg_storage_mkdir(dir);
+}
+const char *core_rg_dirname(const char *path)
+{
+    return gw_firmware_abi()->rg_dirname(path);
+}
+
+/* File-manager helpers (appended to the ABI after the v2 cancellable-cache block).
+ * Older firmware ends its table before them, and whatever follows the table in flash is
+ * not guaranteed to be NULL, so check `size` before reading the slot. */
+#define CORE_ABI_HAS(field) \
+    (gw_firmware_abi()->size >= offsetof(gw_firmware_abi_t, field) + sizeof(void *) && \
+     gw_firmware_abi()->field != NULL)
+bool core_rg_storage_rename(const char *old_path, const char *new_path)
+{
+    if (!CORE_ABI_HAS(rg_storage_rename))
+        return false;
+    return gw_firmware_abi()->rg_storage_rename(old_path, new_path);
+}
+bool core_rg_storage_free_space(const char *path, uint64_t *free_bytes, uint64_t *total_bytes)
+{
+    if (!CORE_ABI_HAS(rg_storage_free_space))
+        return false;
+    return gw_firmware_abi()->rg_storage_free_space(path, free_bytes, total_bytes);
 }

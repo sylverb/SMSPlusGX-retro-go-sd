@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Retro-Go SD core SDK contributors
 # core_common symbol renaming (objcopy --redefine-syms), shared by every
 # standalone core built from cores/_template/. Applied to every object file
 # that makes up a core EXCEPT gw_core_bridge.o itself (which defines the
@@ -223,7 +225,7 @@ lzma_inflate core_lzma_inflate
 lz4_uncompress core_lz4_uncompress
 lz4_get_file_size core_lz4_get_file_size
 odroid_system_switch_app core_odroid_system_switch_app
-# --- Tamagotchi P1 ---
+# --- Frame pacing ---
 common_emu_frame_loop_reset core_common_emu_frame_loop_reset
 # --- GBA (gpSP) ---
 get_SystemCoreClock core_get_SystemCoreClock
@@ -261,3 +263,21 @@ odroid_overlay_get_font_size core_odroid_overlay_get_font_size
 odroid_overlay_get_font_width core_odroid_overlay_get_font_width
 odroid_overlay_draw_fill_rect core_odroid_overlay_draw_fill_rect
 imlib_draw_image core_imlib_draw_image
+lookup_data_in_flash core_lookup_data_in_flash
+store_data_in_flash core_store_data_in_flash
+store_data_set_progress_cb core_store_data_set_progress_cb
+store_data_begin core_store_data_begin
+store_data_append core_store_data_append
+store_data_finish core_store_data_finish
+store_data_abort core_store_data_abort
+flash_cache_usable_size core_flash_cache_usable_size
+lcd_get_mode core_lcd_get_mode
+odroid_overlay_draw_progress_bar core_odroid_overlay_draw_progress_bar
+odroid_overlay_draw_progress_bar_cancellable core_odroid_overlay_draw_progress_bar_cancellable
+odroid_overlay_progress_poll_cancel core_odroid_overlay_progress_poll_cancel
+odroid_overlay_cache_file_in_flash_cancellable core_odroid_overlay_cache_file_in_flash_cancellable
+odroid_overlay_cache_file_in_flash_relocate_cancellable core_odroid_overlay_cache_file_in_flash_relocate_cancellable
+rg_storage_mkdir core_rg_storage_mkdir
+rg_dirname core_rg_dirname
+rg_storage_rename core_rg_storage_rename
+rg_storage_free_space core_rg_storage_free_space
